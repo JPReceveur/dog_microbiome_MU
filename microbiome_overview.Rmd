@@ -1,0 +1,1070 @@
+---
+title: "Microbiome Overview"
+author: "JReceveur"
+date: "`r Sys.Date()`"
+output: 
+  html_document:
+    code_folding: hide
+    toc: true
+    toc_float: true
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r package_load,include=FALSE}
+#setwd("C:/Users/dgonz/OneDrive - Millersville University/Microbiome data/dog_microbiome")
+#setwd("~/Documents/RandomProjects/2026/dog_microbiome/dog_microbiome_MU")
+set.seed(2345423)
+library(ggplot2)
+library(plyr)
+library(dplyr)
+library(dada2)
+library(phyloseq)
+library(vegan)
+library(randomForest)
+library(readxl)
+library(MicrobiomeStat)
+library(ggpubr)
+library(DESeq2)
+theme_set(theme_bw())
+```
+
+```{r file_import}
+ASV_table<- read.csv("file_import/260302_BRAVO_all_runs_dada2_abundance_table.csv",header=T)
+taxonomy <- read.table("file_import/SILVA_138.2.raw.csv",header=T,sep=",")
+#metadata<-read.table("file_import/dog_metadata_4Mar2026_jr.txt",header=T,sep="\t")
+metadata<-read.table("file_import/metadata_updated_jr.txt",header=T,sep="\t")
+rownames(metadata)<- metadata$sample
+metadata$trt_sex<-paste0(metadata$timepoint,"_",metadata$sex)
+metadata$trt_sex<-factor(metadata$trt_sex, levels=c("pre_F","post_F","pre_M","post_M","control_NEGCON","control_POSCON"))
+metadata$timepoint<-factor(metadata$timepoint, levels=c("pre","post","control"))
+asv_table = otu_table(t(as.matrix(ASV_table[,-1])), taxa_are_rows=TRUE)
+colnames(asv_table) = ASV_table$X
+
+
+tax_table = tax_table(as.matrix(taxonomy[,-1]))
+rownames(tax_table) = taxonomy$X
+metadata_ps = sample_data(metadata)
+sample_names(metadata_ps)<- metadata$Sample
+
+
+ps = phyloseq(asv_table, tax_table, metadata_ps)
+ps
+colsums<-sum(colSums(otu_table(ps)))
+print(paste0("Total reads in dataset: ", colsums))
+```
+
+
+
+
+# Controls
+
+One positive sequencing control, one negative sequencing control, and two negative extraction controls were included.
+
+```{r plot_controls,warning=FALSE}
+
+controls <-subset_samples(ps, timepoint == "control")
+controls <- prune_taxa(taxa_sums(controls) > 0, controls)
+colSums(otu_table(controls))
+# remove taxa with zero reads
+
+controls_rel  = transform_sample_counts(controls, function(x) x / sum(x) ) #transform samples based on relative abundance
+
+plot_bar(controls, fill="Family")
+plot_bar(controls_rel, fill="Family")+ylab("Relative Abundance")
+```
+
+
+
+
+```{r,warning=FALSE}
+
+controls <-subset_samples(ps, timepoint == "control")
+controls <- prune_taxa(taxa_sums(controls) > 0, controls)
+colSums(otu_table(controls))
+# remove taxa with zero reads
+
+controls_rel  = transform_sample_counts(controls, function(x) x / sum(x) ) #transform samples based on relative abundance
+
+plot_bar(controls, fill="Genus")
+plot_bar(controls_rel, fill="Genus")+ylab("Relative Abundance")
+```
+
+
+
+```{r subset_controls,warning=FALSE}
+
+controls <-subset_samples(ps, timepoint == "control")
+controls <- prune_taxa(taxa_sums(controls) > 0, controls)
+colSums(otu_table(controls))
+# remove taxa with zero reads
+
+controls_rel  = transform_sample_counts(controls, function(x) x / sum(x) ) #transform samples based on relative abundance
+
+plot_bar(controls, fill="Species")
+plot_bar(controls_rel, fill="Species")+ylab("Relative Abundance")
+```
+
+
+
+
+To see difference in positive control vs expected compare to https://files.zymoresearch.com/datasheets/ds1706_zymobiomics_microbial_community_standards_data_sheet.pdf?_gl=1*ezdq3p*_gcl_au*NjUxODYzNDMyLjE3NzI2NzU0OTM.
+No major suprises at first glance.
+
+```{r pos_controls}
+pos_controls <- subset_samples(controls, Sample == "Positive_Zymo_Control")
+pos_controls <- prune_taxa(taxa_sums(pos_controls) > 100, pos_controls)
+pos_control_genus <-tax_glom(pos_controls, taxrank="Genus")
+plot_bar(pos_control_genus, fill="Genus")
+```
+
+
+Sequencing control (Negative_Zymo_Control) looks fine, a couple reads but not too bad. The extraction controls are a bit concerning with a high abundance of the most abundant ASV (Streptococcus lutetiensis) and higher reads than a couple of the actual samples. Will have to do some sort of correction for that.
+
+```{r neg controls}
+neg_controls <- subset_samples(controls, sex == "NEGCON")
+neg_controls <- prune_taxa(taxa_sums(neg_controls) > 0, neg_controls)
+neg_controls
+plot_bar(neg_controls, fill="Genus")
+neg_control_tax<-as.data.frame(otu_table(neg_controls))
+neg_control_tax[1:10,]
+tax_table(neg_controls)[1:10,5:7]
+
+ps_subset<- prune_taxa(taxa_names(ps) %in% taxa_names(neg_controls), ps)
+ps_subset <- prune_taxa(taxa_sums(ps_subset) > 0, ps_subset)
+ps_subset
+#View(ps_subset)
+plot_bar(ps_subset, fill="Genus")
+
+```
+
+Will definitely end up dropping at least samples 3A and its pair (3B), has lower read count than the neg controls. There is a lot of sequencing depth here (plenty of samples with 100,000+ read depth) but it would mean losing a lot of sampling pairs. The rarefaction curves level off by 10k so no need to go much future than that, the extra reads don't really do anything for the diversity. Using 4k for now.
+
+# Sequencing depth
+
+```{r seq_depth,warning=FALSE}
+matrix <- t(as.matrix(asv_table))
+class(matrix) <- "matrix"
+tidy_curve<-rarecurve(matrix,step=1000,cex=0.5,label=F,tidy=T)
+subset_curve<-subset(tidy_curve, Sample <10000)
+
+ggplot(subset_curve, aes(x=Sample, y=Species,group = Site)) +
+  geom_line() +
+  theme_bw() +
+  labs(x="Number of reads", y="Number of ASVs") +
+  ggtitle("Rarefaction curves for all samples") +
+  theme(legend.position = "none")
+
+sample_counts<-as.data.frame(sample_sums(ps))
+# sort sample counts in ascending order
+sample_counts<-sample_counts[order(sample_counts$`sample_sums(ps)`), , drop = FALSE]
+sample_counts
+```
+
+## Removing samples with low read counts
+
+```{r depth_filtering}
+ps<-subset_samples(ps, timepoint != "control")
+
+hist(sample_sums(ps), main="No filtering")
+print(paste0(nsamples(ps)," samples present with no filtering"))
+a<-prune_samples(sample_sums(ps) >= 1000, ps)
+#hist(sample_sums(a), main="nReads >=1000")
+print(paste0(nsamples(a)," samples present with filtering to 1000 reads"))
+a<-prune_samples(sample_sums(ps) >= 2000, ps)
+#hist(sample_sums(a), main="nReads >=2000")
+print(paste0(nsamples(a)," samples present with filtering to 2000 reads"))
+a<-prune_samples(sample_sums(ps) >= 4000, ps)
+print(paste0(nsamples(a)," samples present with filtering to 4000 reads"))
+
+a<-prune_samples(sample_sums(ps) >= 5000, ps)
+print(paste0(nsamples(a)," samples present with filtering to 5000 reads"))
+
+ps1<-prune_samples(sample_sums(ps) >= 4000, ps)
+ps1
+
+```
+
+
+#Decontamination and filtering
+```{r}
+#BiocManager::install("decontam")
+library(decontam)
+sampledf <- as(sample_data(ps), "data.frame")
+sampledf$is.neg <- rownames(sampledf) %in% c("X24A", "X24B")
+sample_data(ps) <- sample_data(sampledf)
+table(sample_data(ps)$is.neg)
+contamdf <- isContaminant(ps, method = "prevalence", neg = "is.neg")
+table(contamdf$contaminant)
+head(contamdf[contamdf$contaminant == TRUE, ])
+```
+
+```{r}
+# Create a vector of ASV names from decontam, match the names and the number of zeros to yours
+taxa_to_remove <- c("ASV0000", "ASV0006", "ASV0008", "ASV0009", "ASV0051","ASV0156", "ASV0053", "ASV0108", "ASV0137", "ASV0359")
+ 
+# Keep all taxa except from taxa_to_remove (thats what the ! is doing)
+all_taxa <- taxa_names(ps)
+keep_taxa <- all_taxa[!(all_taxa %in% taxa_to_remove)]
+ 
+ps1 <- prune_taxa(keep_taxa, ps1)
+ps1
+```
+
+Another important feature to consider is the prevalence of ASVs in your dataset. For example, is it statistically meaningful if an ASV is found in only a single sample? Probably not - a single sample won't provide the statistical power needed to conclude that an association exists.
+
+```{r compute_prevalence,warning=FALSE}
+# Compute prevalence of each feature, store as data.frame
+prevdf = apply(X = otu_table(ps1),
+                 MARGIN = ifelse(taxa_are_rows(ps1), yes = 1, no = 2),
+                 FUN = function(x){sum(x > 0)})
+# Add taxonomy and total read counts to this data.frame
+prevdf = data.frame(Prevalence = prevdf,
+                      TotalAbundance = taxa_sums(ps1),
+                      tax_table(ps1))
+
+ggplot(prevdf, aes(x=TotalAbundance, y=Prevalence / nsamples(ps1))) +
+  # Include a guess for parameter, here, we use 4% (present in two samples)
+  geom_hline(yintercept = 0.04, alpha = 0.5, linetype = 2) + 
+  geom_point(size = 2, alpha = 0.7) +
+  scale_x_log10() +  
+  xlab("Total Abundance of ASV") + 
+  ylab("Prevalence of ASV [Frac. Samples]") +
+  facet_wrap(~Class) + 
+  theme_bw() + 
+  theme(axis.text.x=element_text(angle=45, hjust=1),
+        legend.position="none")
+ggsave("plots/Taxa_prevalence.pdf", height=7, width=10)
+```
+
+Filtering prevalence to remove ASVs that are present in less than 4% of samples (2 samples)
+
+```{r filter_prevalence}
+#  Define prevalence threshold as 4% of total samples (2 samples)
+prevalenceThreshold = 0.04 * nsamples(ps1)
+#prevalenceThreshold
+
+# Execute prevalence filter, using `prune_taxa()` function
+keepTaxa = rownames(prevdf)[(prevdf$Prevalence > prevalenceThreshold)]
+ps2 = prune_taxa(keepTaxa, ps1)
+#dim(ps1@otu_table)
+dim(ps2@otu_table)
+```
+
+
+```{r,rarefaction}
+# Change this number based on your samples (see rarefaction curves above)
+ps2 <- rarefy_even_depth(ps2, sample.size = 4700, rngseed = 2345423)
+ps2 <- subset_samples(ps2, pair !="18"&pair!="19"&pair!="3")
+```
+
+
+# Alpha-diversity: the total number of "species" in your sample - regardless of taxonomy.
+  - Shannon Diversity: The proportion of species i relative to the total number of species (pi) is calculated, and then multiplied by the natural logarithm of this proportion (lnpi). The resulting product is summed across species, and multiplied by -1
+  - Simpson Diversity: The proportion of species i relative to the total number of species (pi) is calculated and squared. The squared proportions for all the species are summed, and the reciprocal is taken. Both are popular so we will look at both. 
+
+```{r plot_richness,warning=F}
+# For both shannon and simpson, the higher the value, the more diverse the sample. Shannon ranges from 0-4, simpson ranges from 0-1
+p<-plot_richness(ps2, x="timepoint", measures=c("Shannon", "Simpson"),color="timepoint")
+p+geom_boxplot(data = p$data, aes(x = timepoint, y = value),
+               outlier.shape = NA)+
+  theme(axis.text.x = element_text(angle=90, hjust=1))+
+  geom_point()+xlab("Pre/Post")+
+  scale_color_brewer(palette = "Set1")
+
+alpha<-estimate_richness(ps2, split = TRUE, measures = c("Simpson"))
+rownames(metadata)<- metadata$Sample
+metadata$Simpson<-alpha[match(rownames(metadata), rownames(alpha)), "Simpson"]
+alpha<-estimate_richness(ps2, split = TRUE, measures = c("Shannon"))
+metadata$Shannon<-alpha[match(rownames(metadata), rownames(alpha)), "Shannon"]
+kruskal.test(x=metadata$Simpson, g=metadata$class)
+
+
+p<-plot_richness(ps2, x="breed", measures=c("Shannon", "Simpson"),color="timepoint")
+p+theme(axis.text.x = element_text(angle=90, hjust=1))+xlab("Breed")
+
+
+metadata_subset <-subset(metadata,timepoint != "control"& pair!="3")
+
+
+ggpaired(metadata_subset, x = "timepoint", y = "Simpson", 
+         id = "pair", color = "timepoint", 
+         line.color = "gray", line.size = 0.5,
+         palette = "jco",ylab= "Simpson Diversity") +
+  stat_compare_means(paired = TRUE)+ # Paired Wilcoxon test
+  scale_color_brewer(palette = "Set1")
+ggpaired(metadata_subset, x = "timepoint", y = "Shannon", 
+         id = "pair", color = "timepoint", 
+         line.color = "gray", line.size = 0.5,
+         palette = "jco",ylab = "Shannon Diversity")+
+  stat_compare_means(paired = TRUE)+ # Paired Wilcoxon test
+  scale_color_brewer(palette = "Set1")
+ggplot(metadata_subset, aes(x = timepoint, y = Shannon, group = pair)) +
+  geom_line(color = "gray") +
+  geom_point(aes(color = timepoint), size = 2) +
+  theme_bw() +
+  labs(x = "Sample collection", y = "Shannon diversity") +
+  theme(legend.position = "none")+
+  scale_color_brewer(palette = "Set1")
+
+ggplot(metadata_subset, aes(x = timepoint, y = Shannon, group = pair)) +
+  geom_line(color = "gray") +
+  geom_point(aes(color = timepoint), size = 2) +
+  theme_bw() +
+  labs(x = "Sample collection", y = "Shannon diversity") +
+  theme(legend.position = "none")+
+  facet_wrap(~sex)+scale_color_brewer(palette = "Set1")
+
+ggplot(metadata_subset, aes(x = Protein, y = Shannon,color = Protein)) +
+  geom_boxplot()+ 
+  geom_jitter(width = 0.1)+ 
+  theme_bw() +
+  labs(x = "Diet: Protein content", y = "Shannon diversity") +
+  theme(legend.position = "none")+
+  facet_wrap(~sex)+scale_color_brewer(palette = "Dark2")
+
+ggplot(metadata_subset, aes(x = Fiber, y = Shannon,color = Fiber)) +
+  geom_boxplot()+ 
+  geom_jitter(width = 0.1)+ 
+  theme_bw() +
+  labs(x = "Diet: Fiber content", y = "Shannon diversity") +
+  theme(legend.position = "none")+
+  facet_wrap(~sex)+scale_color_brewer(palette = "Dark2")
+
+
+
+
+ggplot(metadata_subset, aes(x = timepoint, y = Shannon, group = pair)) +
+  geom_line(color = "gray") +
+  geom_point(aes(color = timepoint), size = 2) +
+  theme_bw() +
+  labs(x = "Sample collection", y = "Shannon diversity") +
+  theme(legend.position = "none")+
+  facet_wrap(~class)+scale_color_brewer(palette = "Set1")
+
+metadata_subset$weight<-as.numeric(metadata_subset$weight)
+ggplot(metadata_subset, aes(x = weight, y = Shannon, group = pair)) +
+  geom_line(color = "gray") +
+  geom_point(aes(color = timepoint), size = 2) +
+  theme_bw() +
+  labs(x = "Weight (kg)", y = "Shannon")+
+  facet_wrap(~Protein)
+
+```
+
+
+
+```{r,pre v post}
+# create a new table with the difference in diversity and weight between pre and post for each pair
+metadata_subset$weight<-as.numeric(metadata_subset$weight)
+pre_post_diff <- metadata_subset %>%
+  group_by(pair) %>%
+  summarise(
+    shannon_diff = Shannon[timepoint == "post"] - Shannon[timepoint == "pre"],
+    simpson_diff = Simpson[timepoint == "post"] - Simpson[timepoint == "pre"],
+    weight_diff = weight[timepoint == "post"] - weight[timepoint == "pre"],
+    weight_diff_percent = (weight[timepoint == "post"] - weight[timepoint == "pre"])/weight[timepoint == "pre"]*100,
+  )
+
+pre_post_diff<-merge(pre_post_diff,metadata)
+# remove duplicate pairs
+pre_post_diff<-pre_post_diff[!duplicated(pre_post_diff$pair),]
+ggplot(pre_post_diff, aes(x = weight_diff, y = shannon_diff,color = class,shape = class)) +
+  geom_point() +
+  theme_bw() +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "black") +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "black") +
+  labs(x = "Change in weight (kg) after neutering", y = "Bacterial Shannon diversity change")+theme(legend.position = c(0.8,0.25))+
+  guides(color = guide_legend(title = "Breed Class"),shape = guide_legend(title = "Breed Class"))
+
+
+ggplot(pre_post_diff, aes(x = Protein, y = shannon_diff,color = class,shape = class)) +
+  geom_point() +
+  theme_bw() +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "black") +
+  labs(x = "Protein source", y = "Change in bacterial Shannon diversity")+theme(legend.position = c(0.8,0.25))+
+  guides(color = guide_legend(title = "Breed Class"),shape = guide_legend(title = "Breed Class"))+annotate("text", x = "BEEF", y = 1.25, label = "Higher post neutering", color = "black")
+
+
+pre_post_diff$Fiber<-factor(pre_post_diff$Fiber, levels=c("LOW","MOD"))
+pre_post_diff$class<-factor(pre_post_diff$class, levels=c("SM","MD","LG"))
+
+ggplot(pre_post_diff, aes(x = Fiber, y = shannon_diff,color = class,shape = class)) +
+  geom_jitter(size=3,width = 0.1) +
+  theme_bw() +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "black") +
+  labs(x = "Dietary fiber", y = "Change in diversity (Shannon)")+theme(legend.position = "bottom")+
+  guides(color = guide_legend(title = "Breed Class"),shape = guide_legend(title = "Breed Class"))+annotate("text", x = 1.5, y = 1.2, label = "Higher post \nneutering", color = "black")+annotate("text", x = 1.5, y = -0.6, label = "Higher pre \nneutering", color = "black")+scale_color_brewer(palette = "Dark2")
+
+```
+
+
+```{r}
+ggplot(pre_post_diff, aes(x = weight_diff, y = shannon_diff,color = class,shape = class)) +
+  geom_jitter(size=3,width = 0.1) +
+  theme_bw() +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "black") +
+  labs(x = "Weight difference post neutering (kg)", y = "Change in diversity (Shannon)")+theme(legend.position = "bottom")+
+  guides(color = guide_legend(title = "Breed Class"),shape = guide_legend(title = "Breed Class"))+annotate("text", x = 4, y = 1, label = "Higher diversity\n post neutering", color = "black")+annotate("text", x = 4, y = -0.6, label = "Higher diversity\n pre neutering", color = "black")+scale_color_brewer(palette = "Dark2")
+
+```
+
+
+
+```{r}
+ggplot(pre_post_diff, aes(x = weight_diff_percent, y = shannon_diff,color = class,shape = class)) +
+  geom_jitter(size=3,width = 0.1) +
+  theme_bw() +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "black") +
+  labs(x = "Weight difference post neutering (%)", y = "Change in diversity (Shannon)")+theme(legend.position = "bottom")+
+  guides(color = guide_legend(title = "Breed Class"),shape = guide_legend(title = "Breed Class"))+annotate("text", x = 20, y = 1, label = "Higher diversity\n post neutering", color = "black")+annotate("text", x = 4, y = -0.6, label = "Higher diversity\n pre neutering", color = "black")+scale_color_brewer(palette = "Dark2")
+
+
+
+ggplot(pre_post_diff, aes(x = weight_diff_percent)) +
+  geom_histogram(binwidth = 5, color = "black") +
+  theme_bw() +
+  labs(x = "Weight difference post neutering (%)", y = "Number of dogs")
+
+ggplot(pre_post_diff, aes(x = weight_diff_percent,y= shannon_diff)) +
+  geom_point()+
+  theme_bw()
+
+
+cor.test(pre_post_diff$weight_diff, pre_post_diff$shannon_diff, method = "spearman")
+
+ggplot(pre_post_diff, aes(x = weight_diff,y= shannon_diff)) +
+  geom_point()+
+  theme_bw()
+
+cor.test(pre_post_diff$weight_diff_percent, pre_post_diff$shannon_diff, method = "spearman")
+
+```
+
+
+
+
+```{r}
+sample_data(ps2)$weight<-as.numeric(sample_data(ps2)$weight)
+class(sample_data(ps2)$weight)
+p<-plot_richness(ps2, x="weight", measures=c("Shannon", "Simpson"),color="timepoint")
+p+geom_point()+xlab("Weight (kg)")+theme(axis.text.x = element_text(angle=0, hjust=0.5))
+
+```
+
+
+
+
+```{r}
+p<-plot_richness(ps2, x="class", measures=c("Shannon", "Simpson"),color="timepoint")
+p+geom_boxplot(data = p$data, aes(x = class, y = value),
+               outlier.shape = NA)+
+  theme(axis.text.x = element_text(angle=90, hjust=1))+
+  geom_point()+xlab("Pre/Post")
+```
+
+# Paired alpha diversity
+```{r}
+mStat.obj<-mStat_convert_phyloseq_to_data_obj(ps2)
+
+mStat.obj$meta.dat$timepoint <- factor(mStat.obj$meta.dat$timepoint, levels = c("pre", "post"))
+
+generate_alpha_test_pair(
+   data.obj = mStat.obj,
+   alpha.obj = NULL,
+   time.var = "timepoint",
+   alpha.name = c("shannon","observed_species"),
+   subject.var = "pair",
+   group.var = "class",
+   adj.vars = "sex"
+)
+
+```
+
+# Beta-diversity: the comparison of specific taxa and relative abundances between samples.
+- There are a lot of ways to measure beta-diversity, but distance or dissimilarity-based metrics are the most common methods. There are many choices: 
+  - Bray-Curtis: Use for relative abundance data. Dissimilarity index which compares the composition of two samples. If they are the same, BC = 0, if they are completely different, BC=1 - therefore BC isn't really a distance metric, but rather a measure of dissimilarity. 
+  - Jensen-Shannon: Use for relative abundance data. The divergence of sample composition from the mean of the two samples combined. 
+  - Jaccard: This is used for presence/absence data. Instead of using relative abundances, each ASV would be considered just present or absent.  
+  - UniFrac: Requires a phylogenetic tree of ASVs which aids in determining taxonomic differences. -We did not do this for this analysis, but if you do it for yours (see the referenced tutorial in references), you will load the resulting phylogenetic tree into your phyloseq object along with the taxa, otu table, and metadata. (https://joey711.github.io/phyloseq-demo/unifrac.html)
+  
+  - Reduction of distances can be performed using multiple ordination methods, including Principle Coordinates Analysis (PCoA) or Non-metric MultiDimensional Scaling (NMDS). The data reduction methods reduce distance matrix data to linear axes. 
+  -- For PCoA, PCA, etc, The first axis always explains the most variance, the second axis explains the second most variance, and so on. Most ordination plots show the first and second axis (x and y, respectively), but pay attention to how much variance is explained by each - there may be something interesting in the 3rd axis or others!
+  -- The aim of NMDS is to preserve and represent the ordering of the observations in few dimensions while the objective of the other methods is  to preserve the exact distance between observations, and to find the combination of original axes that maximize the explained variance.
+
+We can  examine the data using ordination directly in phyloseq:
+Let's have a look at the composition in general:
+ord_meths = c("DCA", "CCA", "RDA", "DPCoA", "NMDS", "MDS", "PCoA")
+
+```{r ordination_metrics, warning=FALSE}
+set.seed(12546)# Setting a random seed makes the starting point of the methods the same each time (i.e. so your results are the same the next time you run the same command)
+
+bray.pcoa <- ordinate(ps2, method = "PCoA", distance = "bray")
+jsd.pcoa <- ordinate(ps2, method = "PCoA", distance = "jsd")
+```
+
+
+```{r plot_ordinations}
+eigenvalues <- jsd.pcoa$values
+plot(eigenvalues$Eigenvalues,ylab= "Eigenvalue",xlab="Principal Coordinate")
+
+plot_ordination(ps2, jsd.pcoa, title="JSD PCoA - Pre/Post", color="timepoint")
+
+plot_ordination(ps2, jsd.pcoa, title="JSD PCoA - Pre/Post, by pair", color="timepoint")+facet_wrap(~pair)
+
+plot_ordination(ps2, jsd.pcoa, title="JSD PCoA - Pre/Post, by diet", color="timepoint")+facet_wrap(~Protein)
+
+plot_ordination(ps2, jsd.pcoa, title="JSD PCoA - Pre/Post, by sex", color="timepoint")+facet_wrap(~sex)
+
+
+GPdist<-phyloseq::distance(ps2, "jsd")
+adonis2(GPdist ~ timepoint*class, as(sample_data(ps2), "data.frame"),By ="terms")
+
+adonis2(GPdist ~ Fiber, as(sample_data(ps2), "data.frame"))
+
+h1 <- with(as(sample_data(ps2), "data.frame"), how(nperm = 999, blocks = pair))
+adonis2(GPdist ~ timepoint*class, as(sample_data(ps2), "data.frame"),permutations =h1,by="terms")
+
+
+h1 <- with(as(sample_data(ps2), "data.frame"), how(nperm = 999, blocks = pair))
+ord <- rda(t(as.matrix(otu_table(ps2))) ~ timepoint + Condition(pair), data = as(sample_data(ps2), "data.frame"))
+anova(ord, permutations = h1)
+```
+
+## Beta dispersion
+
+```{r}
+GPdist<-phyloseq::distance(ps2, "jsd")
+beta_dispersion<-betadisper(GPdist,sample_data(ps2)$timepoint)
+boxplot(beta_dispersion, xlab = "Pre/Post")
+
+beta_dispersion<-betadisper(GPdist,sample_data(ps2)$breed)
+boxplot(beta_dispersion, xlab = "Breed")
+
+beta_dispersion<-betadisper(GPdist,sample_data(ps2)$Protein)
+boxplot(beta_dispersion, xlab = "Diet: Protein")
+```
+
+
+# Paired beta diversity
+
+```{r paired_beta_diversity, warning=FALSE,message=FALSE}
+mStat.obj<-mStat_convert_phyloseq_to_data_obj(ps2)
+mStat.obj$meta.dat$timepoint <- factor(mStat.obj$meta.dat$timepoint, levels = c("pre", "post"))
+
+beta_ord<-generate_beta_ordination_pair(
+  data.obj = mStat.obj,
+  dist.obj = NULL,
+  pc.obj = NULL,
+  change.base = "post",
+  subject.var = "pair",
+  time.var = "timepoint",
+  dist.name = c("BC"),
+  group.var = "timepoint",
+  adj.vars = "sex",
+  base.size=25,
+  theme.choice = "bw",
+  
+  
+)
+beta_ord$BC+theme_bw(base_size = 30)+
+  theme(legend.position = "bottom")+
+  scale_color_brewer(palette = "Set1")+
+  guides(color = guide_legend(title = "Sample collection"),shape = guide_legend(title = "Sample collection"))
+
+
+```
+
+# Taxa plots
+
+```{r facet_taxa_plot,warning=FALSE,message=FALSE}
+ps2_relative  = transform_sample_counts(ps2, function(x) x / sum(x) ) #transform samples based on relative abundance
+ps2_relative <-subset_samples(ps2_relative, pair != "3") # remove unmatched pair
+
+
+FamilyAll=tax_glom(ps2_relative, "Family") # Group together taxa at the family level
+FamilyLevel = filter_taxa(FamilyAll, function(x) mean(x) > 1e-2, TRUE) # Filter out taxa which are less than 1% of the total abundance for plotting
+
+
+df <- psmelt(FamilyLevel) # Turn the phyloseq object into a dataframe
+df$Abundance=df$Abundance*100 #Express the abundance percentages out of 100 instead of 1
+Trtdata <- ddply(df, c("Family","timepoint"), summarise,
+                 N    = length(Abundance),
+                 mean = mean(Abundance),
+                 sd   = sd(Abundance),
+                 se   = sd / sqrt(N)
+)
+ggplot(Trtdata, aes(x=timepoint,y=mean))+geom_bar(aes(fill = Family),colour="black", stat="identity")+geom_errorbar(aes(ymin=mean-se,ymax=mean+se))+facet_wrap(~Family)+xlab("Timepoint")+ylab("Relative Abundance (>1%, SEM)")+scale_fill_viridis_d()
+
+
+Trtdata <- ddply(df, c("Family","timepoint","sex"), summarise,
+                 N    = length(Abundance),
+                 mean = mean(Abundance),
+                 sd   = sd(Abundance),
+                 se   = sd / sqrt(N)
+)
+Trtdata$timepoint<-factor(Trtdata$timepoint, levels=c("pre","post"))
+ggplot(Trtdata, aes(x=timepoint,y=mean))+geom_bar(aes(fill = Family),colour="black", stat="identity")+facet_wrap(~sex)+xlab("Sample collection")+ylab("Relative Abundance (>1%)")+scale_fill_viridis_d()# +geom_errorbar(aes(ymin=mean-se,ymax=mean+se))
+
+
+```
+
+```{r}
+
+plot_bar(FamilyLevel,x="timepoint",y="Abundance",fill="Family")+facet_grid(~pair)+scale_fill_viridis_d()
+
+
+
+df <- psmelt(FamilyLevel) # Turn the phyloseq object into a dataframe
+df$Abundance=df$Abundance*100 #Express the abundance percentages out of 100 instead of 1
+Trtdata <- ddply(df, c("Family","timepoint","pair"), summarise,
+                 N    = length(Abundance),
+                 mean = mean(Abundance),
+                 sd   = sd(Abundance),
+                 se   = sd / sqrt(N)
+)
+
+Trtdata$pair<-factor(Trtdata$pair, levels=c("1","2","3","4","5","6","7","8","9","10",
+                                            "11","12","13","14","15","16","17","18",
+                                            "19","20","21","22","23"))
+Trtdata$timepoint<-factor(Trtdata$timepoint, levels=c("pre","post"))
+Trtdata_levels<-levels(factor(Trtdata$Family))
+Trtdata_levels<-c(Trtdata_levels,"Other")
+
+# add an other category for the family level taxa that are less than 1% of the total abundance
+for (i in unique(Trtdata$pair)){
+  for (j in unique(Trtdata$timepoint)){
+    other_mean<-100-sum(Trtdata$mean[Trtdata$timepoint == j & Trtdata$pair == i])
+    other_sd<-sum(Trtdata$sd[Trtdata$timepoint == j & Trtdata$pair == i])
+    other_se<-sum(Trtdata$se[Trtdata$timepoint == j & Trtdata$pair == i])
+    other_n<-sum(Trtdata$N[Trtdata$timepoint == j & Trtdata$pair == i])
+    new_row <- data.frame(Family = "Other", timepoint = j, pair = i, N = other_n, mean = other_mean, sd = other_sd, se = other_se)
+    Trtdata <- rbind(Trtdata, new_row)
+  }
+}
+
+sum(Trtdata$mean[Trtdata$timepoint == "pre" & Trtdata$pair == "1"])
+
+Trtdata$Family<-factor(Trtdata$Family, levels=Trtdata_levels)
+ggplot(Trtdata, aes(x=timepoint,y=mean))+geom_bar(aes(fill = Family),colour="black", stat="identity")+facet_grid(~pair)+xlab("Sample collection")+
+  ylab("Relative Abundance (%)")+scale_fill_viridis_d()+
+  theme(axis.text.x = element_text(angle = 45, hjust = 1,vjust = 1))
+```
+
+```{r breed_taxa}
+FamilyLevel3 = filter_taxa(FamilyAll, function(x) mean(x) > 3e-2, TRUE) # Filter out taxa which are less than 3% of the total abundance for plotting
+
+
+df <- psmelt(FamilyLevel3) # Turn the phyloseq object into a dataframe
+df$Abundance=df$Abundance*100 #Express the abundance percentages out of 100 instead of 1
+df$class_timepoint <-paste0(df$class, "_", df$timepoint)
+Trtdata <- ddply(df, c("Family","class_timepoint"), summarise,
+                 N    = length(Abundance),
+                 mean = mean(Abundance),
+                 sd   = sd(Abundance),
+                 se   = sd / sqrt(N)
+)
+
+
+
+# replace underscores with spaces in Trtdata$class_timepoint
+Trtdata$class_timepoint <- gsub("_", ":", Trtdata$class_timepoint)
+Trtdata$class_timepoint<-factor(Trtdata$class_timepoint, levels=c("SM:pre","SM:post","MD:pre","MD:post","LG:pre","LG:post"))
+
+
+
+ggplot(Trtdata, aes(x=class_timepoint,y=mean))+geom_bar(aes(fill = Family),colour="black", stat="identity")+facet_wrap(~Family)+xlab("Breed size: Sample collection")+
+  ylab("Relative Abundance (%, >3%, SEM)")+scale_fill_viridis_d()+
+  geom_errorbar(aes(ymin=mean-se,ymax=mean+se))+
+  theme(axis.text.x = element_text(angle = 45, hjust = 1,vjust = 1),legend.position = "none")
+```
+
+
+
+## DEseq comparison
+
+```{r DEseq_DE,message=FALSE,warning=FALSE}
+ps2_genus=tax_glom(ps2, "Genus")
+ps2_genus_renamed<-ps2_genus
+taxa_names(ps2_genus_renamed)<-paste0(ps2_genus@tax_table[,"Family"],":",ps2_genus@tax_table[,"Genus"])
+# taxa_names(ps2_genus_renamed)
+DeseqFormatted<-phyloseq_to_deseq2(ps2_genus_renamed,~timepoint) # If you wanted to include them you could use a more complex model here e.g. formula(~ x + y + z)
+DeseqFormatted = estimateSizeFactors(DeseqFormatted, type="poscounts" )
+DeseqFormatted$timepoint<-relevel(DeseqFormatted$timepoint, ref="pre")
+dds <- DESeq2::DESeq(DeseqFormatted)
+results<-DESeq2::results(dds)
+adult_vs_infant <- DESeq2::results(dds, contrast=c("timepoint","pre","post"))
+adult_vs_infant_df<-as.data.frame(adult_vs_infant)
+adult_vs_infant_df<-adult_vs_infant_df[order(adult_vs_infant_df$padj),]
+# rownames(adult_vs_infant_df[1:10,])
+top_10_taxa<-adult_vs_infant_df[1:10,]
+significant_res <- subset(adult_vs_infant_df, adult_vs_infant_df$padj < 0.05)
+
+# if significant_res is empty, print no significant taxa found
+if (nrow(significant_res) == 0) {
+  print("No significant taxa found")
+} else {
+  print("Significant taxa found:")
+  print(significant_res)
+}
+
+#View(adult_vs_infant_df)
+
+deseq_subset<-subset_taxa(ps2_genus_renamed, row.names(tax_table(ps2_genus_renamed))%in% row.names(top_10_taxa))
+deseq_subset_relative  = transform_sample_counts(deseq_subset, function(x) x / sum(x) ) # transform samples based on relative abundance
+df <- psmelt(deseq_subset_relative) # Turn the phyloseq object into a dataframe
+df["Abundance"][is.na(df["Abundance"])]<-0
+  
+df$Genus<-paste0(df$Family,":",df$Genus)
+df$Abundance=df$Abundance*100 #Express the abundance percentages out of 100 instead of 1
+Trtdata <- ddply(df, c("Genus","timepoint"), summarise,
+                 N    = length(Abundance),
+                 mean = mean(Abundance),
+                 sd   = sd(Abundance),
+                 se   = sd / sqrt(N)
+)
+ggplot(Trtdata, aes(x=timepoint,y=mean))+geom_bar(aes(fill = Genus),colour="black", stat="identity")+geom_errorbar(aes(ymin=mean-se,ymax=mean+se))+facet_wrap(~Genus)+xlab("Timepoint")+ylab("Relative Abundance (SEM)")+scale_fill_viridis_d()+theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),legend.position = "none")
+```
+
+```{r}
+DeseqFormatted<-phyloseq_to_deseq2(ps2_genus_renamed,~class) # If you wanted to include them you could use a more complex model here e.g. formula(~ x + y + z)
+DeseqFormatted = estimateSizeFactors(DeseqFormatted, type="poscounts" )
+DeseqFormatted$class<-relevel(DeseqFormatted$class, ref="MD")
+dds <- DESeq2::DESeq(DeseqFormatted)
+results<-DESeq2::results(dds)
+adult_vs_infant <- DESeq2::results(dds, contrast=c("class","SM","MD"))
+adult_vs_infant_df<-as.data.frame(adult_vs_infant)
+adult_vs_infant_df<-adult_vs_infant_df[order(adult_vs_infant_df$padj),]
+# rownames(adult_vs_infant_df[1:10,])
+top_10_taxa<-adult_vs_infant_df[1:10,]
+significant_res <- subset(adult_vs_infant_df, adult_vs_infant_df$padj < 0.05)
+
+
+# if significant_res is empty, print no significant taxa found
+if (nrow(significant_res) == 0) {
+  print("No significant taxa found")
+} else {
+  print("Significant taxa found:")
+  print(significant_res)
+}
+
+#View(adult_vs_infant_df)
+
+deseq_subset<-subset_taxa(ps2_genus_renamed, row.names(tax_table(ps2_genus_renamed))%in% row.names(top_10_taxa))
+deseq_subset_relative  = transform_sample_counts(deseq_subset, function(x) x / sum(x) ) # transform samples based on relative abundance
+df <- psmelt(deseq_subset_relative) # Turn the phyloseq object into a dataframe
+df["Abundance"][is.na(df["Abundance"])]<-0
+  
+df$Genus<-paste0(df$Family,":",df$Genus)
+df$Abundance=df$Abundance*100 #Express the abundance percentages out of 100 instead of 1
+Trtdata <- ddply(df, c("Genus","class"), summarise,
+                 N    = length(Abundance),
+                 mean = mean(Abundance),
+                 sd   = sd(Abundance),
+                 se   = sd / sqrt(N)
+)
+ggplot(Trtdata, aes(x=class,y=mean))+geom_bar(aes(fill = Genus),colour="black", stat="identity")+geom_errorbar(aes(ymin=mean-se,ymax=mean+se))+facet_wrap(~Genus)+xlab("Breed class")+ylab("Relative Abundance (SEM)")+scale_fill_viridis_d()+theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),legend.position = "none")
+
+```
+
+# Random forest/ Machine learning
+With the large numbers of taxa, machine learning is another commonly used took for identifying important taxa or developing prediction intervals for continuous data. There are dozens (or more) different modeling frameworks but Random Forest algorithms are a common and well benchmarked option to start with.
+
+
+Categorical: By pre/post
+
+Interpreting fit:
+Out of Bag error: One sample is removed, a model is trained and then used to predict that one sample. The process is then repeated for all the samples to get an average OOB error. This error estimate will almost always be higher than the error estimate using a test/training method. Less robust measure of error but not as sensitive to uneven sampling.
+
+Test vs training set error: A portion of data, usually 30% is randomly set aside and models are trained on the remaining 70% of the data and then the fit is examined. More robust measure of error but can be sensitive to random differences in how samples are portioned into test/training groups, especially important for uneven sampling designs.
+
+Confusion matrix: A summary output table for seeing how well your classification worked for various sample groups. Depending on your dataset characteristics, it will be likely that some groups were better classified than others. This will be an important consideration when interpreting your results. Classification models will give you a result but it is up to you to determine if those result are meaningful/biologically relevent.
+
+```{r ML_categorical}
+ForestData=ps2_genus#Change this one so you don't have to rewrite all variables
+taxa_names(ForestData)<-tax_table(ForestData)[,"Genus"]
+predictors=t(otu_table(ForestData))
+response <- as.factor(sample_data(ForestData)$timepoint)
+rf.data <- data.frame(response, predictors)
+RForest <- randomForest(response~., data = rf.data, ntree = 1000)
+print(RForest)#returns overall Random Forest results
+imp <- importance(RForest)#all the steps that are imp or imp. are building a dataframe that contains info about the taxa used by the Random Forest test to classify treatment 
+imp <- data.frame(predictors = rownames(imp), imp)
+imp.sort <- imp[order(-imp$MeanDecreaseGini), ]
+imp.sort$predictors <- factor(imp.sort$predictors, levels = imp.sort$predictors)
+imp.20 <- imp.sort[1:20, ]
+
+ggplot(imp.20, aes(x = predictors, y = MeanDecreaseGini)) +
+  geom_bar(stat = "identity", fill = "indianred") +
+  coord_flip() +
+  ggtitle("Most important genera for classifying  samples by timepoint Group")#\n in a string tells it to start a new line
+
+genus_names <- imp.20$predictors
+
+r <- rownames(tax_table(ForestData)) %in% genus_names
+
+PredictorTable<-knitr::kable(tax_table(ForestData)[r, ])#returns a list of the most important predictors for Random Forest Classification
+PredictorTable
+
+GenusRandomForestSubset = subset_taxa(ForestData, row.names(tax_table(ForestData))%in% genus_names)
+GenusRandomForestSubset  = transform_sample_counts(GenusRandomForestSubset, function(x) x / sum(x) ) # transform samples based on relative abundance
+
+#GenusRandomForestSubset
+
+df <- psmelt(GenusRandomForestSubset)
+df$Abundance=df$Abundance*100
+Trtdata <- ddply(df, c("Genus", "timepoint"), summarise,
+                 N    = length(Abundance),
+                 mean = mean(Abundance),
+                 sd   = sd(Abundance),
+                 se   = sd / sqrt(N)
+)
+#Trtdata
+cdataplot=ggplot(Trtdata, aes(x=timepoint,y=mean))+geom_bar(aes(fill = timepoint),colour="black", stat="identity")+ facet_grid(~Genus)+xlab("Timepoint")+ylab("Relative Abundance (%, SEM)") + theme(axis.text.x = element_text(angle = 0, hjust = 0.5))+theme(axis.title.x=element_blank())+facet_wrap(~Genus,scales = "free_y")+geom_errorbar(aes(ymin=mean-se,ymax=mean+se))
+cdataplot
+
+
+
+taxa_names(ForestData)<-tax_table(ForestData)[,"Genus"]
+predictors=t(otu_table(ForestData))
+response <- as.factor(sample_data(ForestData)$pair)
+rf.data <- data.frame(response, predictors)
+RForest <- randomForest(response~., data = rf.data, ntree = 1000)
+print(RForest)
+```
+
+
+```{r}
+set.seed(147)
+sample_data(ps2_genus)
+
+
+Genus <- as.data.frame(t((otu_table(ps2_genus))))
+Genus$sample <- rownames(Genus)
+metadata$sample_name<-rownames(metadata)
+metadata$sample<-metadata$Sample
+meta_sa <- metadata %>% select(sample, weight)
+Genus_merged <- merge(meta_sa, Genus, by = 'sample')
+head(meta_sa)
+head(Genus_merged)
+Genus_merged <- Genus_merged[,c(-1)]
+names(Genus_merged) <- make.names(names(Genus_merged))
+Genus_merged$weight <-as.numeric(Genus_merged$weight)
+
+mGenus <- randomForest(
+  formula = weight ~ .,
+  data    = Genus_merged,
+  ntree= 500, keep.inbag=T,importance=T)
+mGenus
+mGenus$rsq[500] # R^2 at final tree
+mGenus$mse[500] # mean square errors
+
+plot(mGenus$predicted,mGenus$y,xlab="Predicted weight",ylab="Actual weight")
+
+plot(mGenus$y,mGenus$predicted-mGenus$y, xlab="Weight", ylab="Differences (prediction vs actual)")
+
+```
+
+
+
+# sample 23
+
+```{r,warning=FALSE}
+
+Sample23 <-subset_samples(ps, pair == "23")
+Sample23 <- prune_taxa(taxa_sums(Sample23) > 0, Sample23)
+colSums(otu_table(Sample23))
+# remove taxa with zero reads
+
+Sample23_rel  = transform_sample_counts(Sample23, function(x) x / sum(x) ) #transform samples based on relative abundance
+
+plot_bar(Sample23, fill="Family")
+plot_bar(Sample23_rel, fill="Family")+ylab("Relative Abundance")
+```
+
+
+# Sample10
+
+```{r,warning=FALSE}
+
+Sample10 <-subset_samples(ps, pair == "10")
+Sample10 <- prune_taxa(taxa_sums(Sample10) > 0, Sample10)
+colSums(otu_table(Sample10))
+# remove taxa with zero reads
+
+Sample10_rel  = transform_sample_counts(Sample10, function(x) x / sum(x) ) #transform samples based on relative abundance
+
+plot_bar(Sample10, fill="Family")
+plot_bar(Sample10_rel, fill="Family")+ylab("Relative Abundance")
+
+
+#df <- psmelt(FamilyLevel3) # Turn the phyloseq object into a dataframe
+#df$Abundance=df$Abundance*100 #Express the abundance percentages out of 100 instead of 1
+Trtdata <- ddply(metadata_subset, c("timepoint","sex"), summarise,
+                 N    = length(Shannon),
+                 mean = mean(Shannon),
+                 sd   = sd(Shannon),
+                 se   = sd / sqrt(N)
+)
+
+
+ddply(metadata_subset, c("sex"), summarise,
+                 N    = length(sex)/2)
+
+
+# remove pair 18 and 19 from metadata
+metadata_subset<-subset(metadata_subset, pair != "18" & pair != "19")
+```
+
+```{r,warning=FALSE}
+
+Sample10 <-subset_samples(ps, pair == "10")
+Sample10 <- prune_taxa(taxa_sums(Sample10) > 0, Sample10)
+colSums(otu_table(Sample10))
+# remove taxa with zero reads
+
+Sample10_rel  = transform_sample_counts(Sample10, function(x) x / sum(x) ) #transform samples based on relative abundance
+
+plot_bar(Sample10, fill="Genus")
+plot_bar(Sample10_rel, fill="Genus")+ylab("Relative Abundance")
+```
+
+
+```{r,warning=FALSE}
+
+Sample23 <-subset_samples(ps, pair == "23")
+Sample23 <- prune_taxa(taxa_sums(Sample23) > 0, Sample23)
+colSums(otu_table(Sample23))
+# remove taxa with zero reads
+
+Sample23_rel  = transform_sample_counts(Sample23, function(x) x / sum(x) ) #transform samples based on relative abundance
+
+plot_bar(Sample23, fill="Genus")
+plot_bar(Sample23_rel, fill="Genus")+ylab("Relative Abundance")
+```
+
+
+
+```{r,warning=FALSE}
+
+Sample23 <-subset_samples(ps, pair == "23")
+Sample23 <- prune_taxa(taxa_sums(Sample23) > 0, Sample23)
+colSums(otu_table(Sample23))
+# remove taxa with zero reads
+
+Sample23_rel  = transform_sample_counts(Sample23, function(x) x / sum(x) ) #transform samples based on relative abundance
+
+plot_bar(Sample23, fill="Species")
+plot_bar(Sample23_rel, fill="Species")+ylab("Relative Abundance")
+```
+
+
+
+
+#Sample 11
+```{r,warning=FALSE}
+
+Sample11 <-subset_samples(ps, pair == "11")
+Sample11 <- prune_taxa(taxa_sums(Sample11) > 0, Sample11)
+colSums(otu_table(Sample11))
+# remove taxa with zero reads
+
+Sample11_rel  = transform_sample_counts(Sample11, function(x) x / sum(x) ) #transform samples based on relative abundance
+
+plot_bar(Sample11, fill="Species")
+plot_bar(Sample11_rel, fill="Species")+ylab("Relative Abundance")
+```
+
+
+
+#Sample 12
+```{r,warning=FALSE}
+
+Sample12 <-subset_samples(ps, pair == "12")
+Sample12 <- prune_taxa(taxa_sums(Sample12) > 0, Sample12)
+colSums(otu_table(Sample12))
+# remove taxa with zero reads
+
+Sample12_rel  = transform_sample_counts(Sample12, function(x) x / sum(x) ) #transform samples based on relative abundance
+
+plot_bar(Sample12, fill="Species")
+plot_bar(Sample12_rel, fill="Species")+ylab("Relative Abundance")
+```
+
+
+#Sample 19
+```{r,warning=FALSE}
+
+Sample19 <-subset_samples(ps, pair == "19")
+Sample19 <- prune_taxa(taxa_sums(Sample19) > 0, Sample19)
+colSums(otu_table(Sample19))
+# remove taxa with zero reads
+
+Sample19_rel  = transform_sample_counts(Sample19, function(x) x / sum(x) ) #transform samples based on relative abundance
+
+plot_bar(Sample19, fill="Species")
+plot_bar(Sample19_rel, fill="Species")+ylab("Relative Abundance")
+```
+
+
+
+#Sample 18
+```{r,warning=FALSE}
+
+Sample18 <-subset_samples(ps, pair == "18")
+Sample18 <- prune_taxa(taxa_sums(Sample18) > 0, Sample18)
+colSums(otu_table(Sample18))
+# remove taxa with zero reads
+
+Sample18_rel  = transform_sample_counts(Sample18, function(x) x / sum(x) ) #transform samples based on relative abundance
+
+plot_bar(Sample18, fill="Species")
+plot_bar(Sample18_rel, fill="Species")+ylab("Relative Abundance")
+```
+
+
+
+# LEFSe
+See https://bioconductor.org/packages//release/bioc/vignettes/lefser/inst/doc/lefser.html#run-lefser
+
+```{r}
+library(SummarizedExperiment)
+library(lefser)
+#BiocManager::install("lefser")
+#BiocManager::install("SummarizedExperiment")
+# remove any unpaired samples
+ps2_subset<-subset_samples(ps2, pair != "3")
+counts <-unclass(otu_table(ps2_subset))
+
+
+coldata <-as(sample_data(ps2_subset), "data.frame")
+SummarizedExperiment_object <- SummarizedExperiment(assays = list(counts = counts), colData = coldata)
+
+
+res<-lefser(relativeAb(SummarizedExperiment_object), 
+                        groupCol = "timepoint")
+res
+lefserPlot(res)
+
+Tax<-as.data.frame(tax_table(ps2_subset))
+Tax$ASV<-rownames(Tax)
+res_merged<- left_join(as.data.frame(res), Tax, by = c("Names" = "ASV"))
+res_merged$Names<-paste0(res_merged$Names,":",res_merged$Genus,":",res_merged$Species)
+lefserPlot(res_merged)
+
+
+
+res_block <- lefser(relativeAb(SummarizedExperiment_object), 
+                        groupCol = "timepoint", 
+                        blockCol = "pair")
+
+
+```
+
+
